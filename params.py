@@ -7,7 +7,7 @@ import os
 def construct_hyper_param():
     parser = argparse.ArgumentParser()
     # train settings
-    parser.add_argument('--num_train_epochs', default=5, type=int)
+    parser.add_argument('--num_train_epochs', default=2, type=int)
     parser.add_argument('--warmup_proportion', default=0.1, type=float)
     parser.add_argument("--batch_size", default=3, type=int,
                         help="Batch size")

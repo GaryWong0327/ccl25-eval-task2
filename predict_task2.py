@@ -117,7 +117,7 @@ def test(model, val_loader):
                 predicts += idx
             pass
     data_json = json.dumps(predicts, indent=1, ensure_ascii=False)
-    with open('dataset/A_task2_test.json', 'w', encoding='utf8', newline='\n') as f:
+    with open('dataset/B_task2_test.json', 'w', encoding='utf8', newline='\n') as f:
         f.write(data_json)
 
 

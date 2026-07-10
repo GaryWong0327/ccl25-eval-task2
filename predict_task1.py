@@ -95,7 +95,7 @@ def test(model, test_loader):
                 all_dataset.append([sentence_id[i], idx2label[pred[i]]])
 
     data_json = json.dumps(all_dataset, indent=1, ensure_ascii=False)
-    with open('dataset/A_task1_test.json', 'w', encoding='utf8', newline='\n') as f:
+    with open('dataset/B_task1_test.json', 'w', encoding='utf8', newline='\n') as f:
         f.write(data_json)
 
 

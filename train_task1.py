@@ -12,34 +12,11 @@ from transformers import BertConfig, BertTokenizer, BertForTokenClassification
 from dataset_task1 import Dataset
 from params import args
 from model_task1 import Model
+from utils import FGM, warmup_linear, add_noisy_tune
+from torch.utils.tensorboard import SummaryWriter
+from datetime import datetime
 
 
-class FGM():
-    def __init__(self, model):
-        self.model = model
-        self.backup = {}
-
-    def attack(self, epsilon=1., emb_name='embeddings'):
-        for name, param in self.model.named_parameters():
-            if param.requires_grad and emb_name in name:
-                self.backup[name] = param.data.clone()
-                norm = torch.norm(param.grad)  # 默认为2范数
-                if norm != 0:
-                    r_at = epsilon * param.grad / norm
-                    param.data.add_(r_at)
-
-    def restore(self, emb_name='embeddings'):
-        for name, param in self.model.named_parameters():
-            if param.requires_grad and emb_name in name:
-                assert name in self.backup
-                param.data = self.backup[name]
-        self.backup = {}
-
-
-def warmup_linear(x, warmup=0.002):
-    if x < warmup:
-        return x / warmup
-    return max((x - 1.) / (warmup - 1.), 0)
 
 
 def get_model_input(data, device=None):
@@ -96,7 +73,7 @@ def eval(model, val_loader):
     return correct / (total + 1e-6)
 
 
-def train(model, train_loader, val_loader):
+def train(model, train_loader, val_loader, writer=None):
     param_optimizer = list(model.named_parameters())
     no_decay = ['bias', 'LayerNorm.bias', 'LayerNorm.weight']
     optimizer_grouped_parameters = [
@@ -106,15 +83,7 @@ def train(model, train_loader, val_loader):
             nd in n for nd in no_decay)], 'weight_decay': 0.0}
     ]
 
-    # *******************  NoisyTune  ****************
-
-    noise_lambda = 0.15
-    for name, para in param_optimizer:
-        model.state_dict()[name][:] += \
-            (torch.rand(para.size()).to(device) - 0.5) * \
-            noise_lambda * torch.std(para)
-
-    # ***********************************************
+    add_noisy_tune(model)
 
 
     total_steps = int(len(train_loader) * args.num_train_epochs /
@@ -145,6 +114,9 @@ def train(model, train_loader, val_loader):
             if (step + 1) % 1000 == 0:
                 print(
                     f'loss: {total_loss / (step + 1)}')
+            if writer is not None and (step + 1) % 100 == 0:
+                writer.add_scalar('train/loss', total_loss / (step + 1), global_step)
+                writer.add_scalar('train/lr', optimizer.param_groups[0]['lr'], global_step)
 
             loss.backward()
 
@@ -168,6 +140,9 @@ def train(model, train_loader, val_loader):
             # break
 
         acc = eval(model, val_loader)
+        if writer is not None:
+            writer.add_scalar('val/accuracy', acc, i_epoch)
+            writer.add_scalar('val/best_accuracy', best_acc, i_epoch)
 
         if acc > best_acc:
             print(f'saved! new best acc {acc}, ori_acc {best_acc}')
@@ -179,18 +154,6 @@ def train(model, train_loader, val_loader):
             print(f'current acc: {acc}')
 
         # train_loader.dataset.gen_data()
-
-
-def load_pretrained_bert(bert_model, init_checkpoint):
-    if init_checkpoint is not None:
-        state = torch.load(init_checkpoint, map_location='cpu')
-        if 'model_bert_best' in init_checkpoint:
-            bert_model.load_state_dict(state['model_bert'], strict=False)
-        else:
-            state = {k.replace('bert.', '').replace('roformer.', ''): v for k, v in state.items() if
-                     not k.startswith('cls.')}
-            # state['embeddings.token_type_embeddings.weight'] = state['embeddings.token_type_embeddings.weight'][:2, :]
-            bert_model.load_state_dict(state, strict=False)
 
 
 if __name__ == '__main__':
@@ -234,4 +197,6 @@ if __name__ == '__main__':
         collate_fn=partial(get_model_input, device=device),
         drop_last=False
     )
-    train(model, train_loader, val_loader)
+    writer = SummaryWriter(f'runs/task1_{datetime.now().strftime("%Y%m%d_%H%M%S")}')
+    train(model, train_loader, val_loader, writer=writer)
+    writer.close()
