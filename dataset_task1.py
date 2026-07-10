@@ -31,7 +31,20 @@ class Dataset(torch.utils.data.Dataset):
         data = self.tokenizer.encode_plus(list(d1['text']))
         input_ids = data.data['input_ids']
         attention_mask = data.data['attention_mask']
-        target = [d1["target"][-1]["start"] + 1, d1["target"][-1]["end"] + 1]
+
+        # 改进二：在 trigger 两侧插入 [unused1]/[unused2] 标记
+        target_start = d1["target"][-1]["start"] + 1  # +1 对齐 [CLS]
+        target_end = d1["target"][-1]["end"] + 1
+        unused1_id = self.tokenizer.convert_tokens_to_ids('[unused1]')
+        unused2_id = self.tokenizer.convert_tokens_to_ids('[unused2]')
+
+        # 先插结束标记（不影响 start/end），再插开始标记
+        input_ids = input_ids[:target_end + 1] + [unused2_id] + input_ids[target_end + 1:]
+        attention_mask = attention_mask[:target_end + 1] + [1] + attention_mask[target_end + 1:]
+        input_ids = input_ids[:target_start] + [unused1_id] + input_ids[target_start:]
+        attention_mask = attention_mask[:target_start] + [1] + attention_mask[target_start:]
+
+        target = [target_start + 1, target_end + 1]
         label = self.label2idx[d1["frame"]]
         sentence_id = d1["sentence_id"]
 

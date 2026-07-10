@@ -52,12 +52,27 @@ class Dataset(torch.utils.data.Dataset):
         data = self.tokenizer.encode_plus(list(d1['text']))
         input_ids = data.data['input_ids']
         attention_mask = data.data['attention_mask']
+        target = list(d1["target"])
         label_idx = d1["label_idx"]
-        label = d1["label_class"]
-        target = d1["target"]
+
+        # trigger 标记
         input_ids = input_ids[0: target[0]] + [1] + input_ids[target[0]: target[1] + 1] + [2] + input_ids[
                                                                                                 target[1] + 1:]
         attention_mask = attention_mask + [1, 1]
+
+        # 改进二：论元 span 两侧插入 [unused3]/[unused4] 标记
+        unused3_id = self.tokenizer.convert_tokens_to_ids('[unused3]')
+        unused4_id = self.tokenizer.convert_tokens_to_ids('[unused4]')
+        input_ids = input_ids[:label_idx[1] + 1] + [unused4_id] + input_ids[label_idx[1] + 1:]
+        attention_mask = attention_mask[:label_idx[1] + 1] + [1] + attention_mask[label_idx[1] + 1:]
+        input_ids = input_ids[:label_idx[0]] + [unused3_id] + input_ids[label_idx[0]:]
+        attention_mask = attention_mask[:label_idx[0]] + [1] + attention_mask[label_idx[0]:]
+
+        # 论元在 trigger 之前时，trigger 坐标被论元标记偏移 2 位
+        if label_idx[1] < target[0]:
+            target = [target[0] + 2, target[1] + 2]
+
+        label = d1["label_class"]
         sentence_id = d1["sentence_id"]
 
         return input_ids, attention_mask, label_idx, label, sentence_id
