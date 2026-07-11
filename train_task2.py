@@ -194,7 +194,20 @@ if __name__ == '__main__':
     # os.environ['CUDA_VISIBLE_DEVICES'] = '0'
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    tokenizer = BertTokenizer(vocab_file=args.vocab_file,
+    # Auto-detect RoBERTa if available (falls back to BERT-wwm-ext)
+    roberta_path = './chinese_roberta_wwm_ext'
+    if os.path.isdir(roberta_path) and os.path.exists(os.path.join(roberta_path, 'pytorch_model.bin')):
+        print('[INFO] Using RoBERTa-wwm-ext (T5 position encoding)')
+        config_file = os.path.join(roberta_path, 'config.json')
+        vocab_file = os.path.join(roberta_path, 'vocab.txt')
+        init_ckpt = os.path.join(roberta_path, 'pytorch_model.bin')
+    else:
+        print('[INFO] RoBERTa not found, using BERT-wwm-ext')
+        config_file = args.config_file
+        vocab_file = args.vocab_file
+        init_ckpt = args.init_checkpoint
+
+    tokenizer = BertTokenizer(vocab_file=vocab_file,
                               do_lower_case=True)
 
     train_dataset = Dataset("./dataset/cfn-train.json",
@@ -204,15 +217,12 @@ if __name__ == '__main__':
                           "./dataset/frame_info.json",
                           tokenizer)
 
-    config = BertConfig.from_json_file(args.config_file)
-    # BertConfig.from_pretrained('hfl/chinese-bert-wwm-ext')
+    config = BertConfig.from_json_file(config_file)
     config.num_labels = 1
     config.max_cls = train_dataset.max_cls
     model = Model(config)
-    # load_pretrained_bert(model, args.init_checkpoint)
-    state = torch.load(args.init_checkpoint, map_location='cpu')
+    state = torch.load(init_ckpt, map_location='cpu')
     msg = model.load_state_dict(state, strict=False)
-    # model.load_state_dict(torch.load('', map_location='cpu'))
     model = model.to(device)
     args.num_train_epochs = 5
     train_loader = DataLoader(

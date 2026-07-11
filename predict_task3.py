@@ -11,7 +11,7 @@ from tqdm import tqdm
 from transformers import BertConfig, BertTokenizer, BertForTokenClassification
 from params import args
 from model_task3 import Model
-
+import os
 
 class Dataset(torch.utils.data.Dataset):
 
@@ -150,7 +150,16 @@ if __name__ == '__main__':
     # os.environ['CUDA_VISIBLE_DEVICES'] = '0'
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    tokenizer = BertTokenizer(vocab_file=args.vocab_file,
+    # Auto-detect RoBERTa config
+    roberta_path = './chinese_roberta_wwm_ext'
+    if os.path.isdir(roberta_path) and os.path.exists(os.path.join(roberta_path, 'pytorch_model.bin')):
+        config_file = os.path.join(roberta_path, 'config.json')
+        vocab_file = os.path.join(roberta_path, 'vocab.txt')
+    else:
+        config_file = args.config_file
+        vocab_file = args.vocab_file
+
+    tokenizer = BertTokenizer(vocab_file=vocab_file,
                               do_lower_case=True)
 
     test_dataset = Dataset("./dataset/cfn-test-B.json",
@@ -158,14 +167,11 @@ if __name__ == '__main__':
                             "./dataset/B_task2_test.json",
                             tokenizer)
 
-    config = BertConfig.from_json_file(args.config_file)
-    # BertConfig.from_pretrained('hfl/chinese-bert-wwm-ext')
+    config = BertConfig.from_json_file(config_file)
     config.num_labels = test_dataset.num_labels
     model = Model(config)
-    # load_pretrained_bert(model, args.init_checkpoint)
     state = torch.load("saves/model_task3_best.bin", map_location='cpu')
     msg = model.load_state_dict(state, strict=False)
-    # model.load_state_dict(torch.load('', map_location='cpu'))
     model = model.to(device)
 
     test_loader = DataLoader(
