@@ -13,6 +13,7 @@ from params import args
 from model_task3 import Model
 import os
 
+
 class Dataset(torch.utils.data.Dataset):
 
     def __init__(self, json_file, label_file, task1_file, task2_file, tokenizer, for_test=False):
@@ -42,6 +43,13 @@ class Dataset(torch.utils.data.Dataset):
             self.frame2idx[line["frame_name"]] = i
         self.num_frames = len(self.frame2idx)
 
+        # Build frame→role mask
+        self.frame_role_mask = torch.zeros(self.num_frames, self.num_labels, dtype=torch.bool)
+        for f_idx, line in enumerate(self.ori_labels):
+            for fes in line["fes"]:
+                r_idx = self.label2idx[fes["fe_name"]]
+                self.frame_role_mask[f_idx, r_idx] = True
+
         # Build sentence_id→frame_label mapping from Task 1 output
         self.sent2frame = {}
         for item in self.task1_data:
@@ -52,6 +60,8 @@ class Dataset(torch.utils.data.Dataset):
             text = line["text"]
             target = [line["target"][-1]["start"] + 1, line["target"][-1]["end"] + 1]
             self.data_dict[line["sentence_id"]] = {"text": text, "target": target}
+
+        # Build per-argument data
         self.data = []
         for line in self.task2_data:
             text = self.data_dict[line[0]]["text"]
@@ -67,81 +77,83 @@ class Dataset(torch.utils.data.Dataset):
                 "target": target,
                 "ori_target": [line[1], line[2]]
             })
+
+        # Group by sentence_id
+        self.sent_arg_groups = {}
+        for idx, item in enumerate(self.data):
+            sid = item["sentence_id"]
+            if sid not in self.sent_arg_groups:
+                self.sent_arg_groups[sid] = []
+            self.sent_arg_groups[sid].append(idx)
+        self.sentence_ids = list(self.sent_arg_groups.keys())
+
         self.num_labels = len(self.idx2label)
-        pass
 
     def __len__(self):
-        return len(self.data)
+        return len(self.sentence_ids)
 
     def __getitem__(self, item):
-        d1 = self.data[item]
-        data = self.tokenizer.encode_plus(list(d1['text']))
-        input_ids = data.data['input_ids']
-        attention_mask = data.data['attention_mask']
-        target = list(d1["target"])
-        label_idx = d1["label_idx"]
+        sid = self.sentence_ids[item]
+        arg_indices = self.sent_arg_groups[sid]
 
-        # trigger 标记
-        input_ids = input_ids[0: target[0]] + [1] + input_ids[target[0]: target[1] + 1] + [2] + input_ids[
-                                                                                                target[1] + 1:]
-        attention_mask = attention_mask + [1, 1]
+        input_ids_list = []
+        attention_mask_list = []
+        label_idx_list = []
+        ori_target_list = []
+        frame_label = self.sent2frame.get(sid, 0)
 
-        # 改进二：论元 span 两侧插入 [unused3]/[unused4] 标记
-        unused3_id = self.tokenizer.convert_tokens_to_ids('[unused3]')
-        unused4_id = self.tokenizer.convert_tokens_to_ids('[unused4]')
-        input_ids = input_ids[:label_idx[1] + 1] + [unused4_id] + input_ids[label_idx[1] + 1:]
-        attention_mask = attention_mask[:label_idx[1] + 1] + [1] + attention_mask[label_idx[1] + 1:]
-        input_ids = input_ids[:label_idx[0]] + [unused3_id] + input_ids[label_idx[0]:]
-        attention_mask = attention_mask[:label_idx[0]] + [1] + attention_mask[label_idx[0]:]
+        d1_text = self.data[arg_indices[0]]['text']
+        data = self.tokenizer.encode_plus(list(d1_text))
+        base_input_ids = data.data['input_ids']
+        base_attn_mask = data.data['attention_mask']
 
-        # 论元在 trigger 之前时，trigger 坐标被论元标记偏移 2 位
-        if label_idx[1] < target[0]:
-            target = [target[0] + 2, target[1] + 2]
+        for idx in arg_indices:
+            d1 = self.data[idx]
+            input_ids = list(base_input_ids)
+            attention_mask = list(base_attn_mask)
+            target = list(d1["target"])
+            label_idx = d1["label_idx"]
 
-        sentence_id = d1["sentence_id"]
-        ori_target = d1["ori_target"]
-        frame_label = self.sent2frame.get(sentence_id, 0)
+            # trigger markers
+            input_ids = input_ids[0: target[0]] + [1] + input_ids[target[0]: target[1] + 1] + [2] + input_ids[target[1] + 1:]
+            attention_mask = attention_mask + [1, 1]
 
-        return input_ids, attention_mask, label_idx, sentence_id, ori_target, frame_label
+            # argument markers
+            unused3_id = self.tokenizer.convert_tokens_to_ids('[unused3]')
+            unused4_id = self.tokenizer.convert_tokens_to_ids('[unused4]')
+            input_ids = input_ids[:label_idx[1] + 1] + [unused4_id] + input_ids[label_idx[1] + 1:]
+            attention_mask = attention_mask[:label_idx[1] + 1] + [1] + attention_mask[label_idx[1] + 1:]
+            input_ids = input_ids[:label_idx[0]] + [unused3_id] + input_ids[label_idx[0]:]
+            attention_mask = attention_mask[:label_idx[0]] + [1] + attention_mask[label_idx[0]:]
+
+            if label_idx[1] < target[0]:
+                target = [target[0] + 2, target[1] + 2]
+
+            input_ids_list.append(input_ids)
+            attention_mask_list.append(attention_mask)
+            label_idx_list.append(label_idx)
+            ori_target_list.append(d1["ori_target"])
+
+        return input_ids_list, attention_mask_list, label_idx_list, sid, ori_target_list, frame_label
 
 
-def get_model_input(data, device=None):
-    """
-
-    :param data: input_ids1, input_ids2, label_starts, label_ends, true_label
-    :return:
-    """
-
-    def pad(d, max_len, v=0):
-        return d + [v] * (max_len - len(d))
-
-    bs = len(data)
-    max_len = max([len(x[0]) for x in data])
-
-    input_ids_list = []
-    attention_mask_list = []
-    target = []
-    sentence_id = []
-    ori_target = []
-    frame_label = []
+def collate_fn(data, device=None):
+    batch_input_ids = []
+    batch_attn_mask = []
+    batch_target = []
+    batch_sid = []
+    batch_ori_target = []
+    batch_frames = []
 
     for d in data:
-        input_ids_list.append(pad(d[0], max_len, 0))
-        attention_mask_list.append(pad(d[1], max_len, 0))
-        target.append(d[2])
-        sentence_id.append(d[3])
-        ori_target.append(d[4])
-        frame_label.append(d[5])
+        batch_input_ids.append(d[0])
+        batch_attn_mask.append(d[1])
+        batch_target.append(d[2])
+        batch_sid.append(d[3])
+        batch_ori_target.append(d[4])
+        batch_frames.append(d[5])
 
-    input_ids = np.array(input_ids_list, dtype=np.compat.long)
-    attention_mask = np.array(attention_mask_list, dtype=np.compat.long)
-    frame_label = np.array(frame_label, dtype=np.int64)
-
-    input_ids = torch.from_numpy(input_ids).to(device)
-    attention_mask = torch.from_numpy(attention_mask).to(device)
-    frame_label = torch.from_numpy(frame_label).long().to(device)
-
-    return input_ids, attention_mask, target, sentence_id, ori_target, frame_label
+    return batch_input_ids, batch_attn_mask, batch_target, batch_sid, batch_ori_target, batch_frames
 
 
 def test(model, val_loader):
@@ -150,26 +162,32 @@ def test(model, val_loader):
     predicts = []
     with torch.no_grad():
         for step, batch in tqdm(enumerate(val_loader), total=len(val_loader), desc='eval'):
-            input_ids, attention_mask, target, sentence_id, ori_target, frame_label = batch
+            input_ids_list, attention_mask_list, target, sentence_id, ori_target, frame_label = batch
 
-            output = model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=None,
-                           frame_label=frame_label, device=device, for_test=True)
+            output = model(input_ids_list=input_ids_list, attention_mask_list=attention_mask_list,
+                           target=target, labels=None, frame_label=frame_label,
+                           device=device, for_test=True)
             logits = output["logits"]
             pred = torch.argmax(F.softmax(logits, dim=-1), dim=-1)
-            for i in range(len(pred)):
-                predicts.append([sentence_id[i], ori_target[i][0], ori_target[i][1], idx2label[pred[i]]])
 
-            pass
+            # Map predictions back to per-argument format
+            idx = 0
+            for b in range(len(sentence_id)):
+                sid = sentence_id[b]
+                n_args = len(target[b])
+                for a in range(n_args):
+                    start, end = ori_target[b][a]
+                    predicts.append([sid, start, end, idx2label[pred[idx].item()]])
+                    idx += 1
+
     data_json = json.dumps(predicts, indent=1, ensure_ascii=False)
     with open('dataset/B_task3_test.json', 'w', encoding='utf8', newline='\n') as f:
         f.write(data_json)
 
 
 if __name__ == '__main__':
-    # os.environ['CUDA_VISIBLE_DEVICES'] = '0'
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Auto-detect RoBERTa config
     roberta_path = './chinese_roberta_wwm_ext'
     if os.path.isdir(roberta_path) and os.path.exists(os.path.join(roberta_path, 'pytorch_model.bin')):
         config_file = os.path.join(roberta_path, 'config.json')
@@ -178,8 +196,7 @@ if __name__ == '__main__':
         config_file = args.config_file
         vocab_file = args.vocab_file
 
-    tokenizer = BertTokenizer(vocab_file=vocab_file,
-                              do_lower_case=True)
+    tokenizer = BertTokenizer(vocab_file=vocab_file, do_lower_case=True)
 
     test_dataset = Dataset("./dataset/cfn-test-B.json",
                             "./dataset/frame_info.json",
@@ -190,6 +207,7 @@ if __name__ == '__main__':
     config = BertConfig.from_json_file(config_file)
     config.num_labels = test_dataset.num_labels
     config.num_frames = test_dataset.num_frames
+    config.frame_role_mask = test_dataset.frame_role_mask
     model = Model(config)
     state = torch.load("saves/model_task3_best.bin", map_location='cpu')
     msg = model.load_state_dict(state, strict=False)
@@ -200,7 +218,7 @@ if __name__ == '__main__':
         dataset=test_dataset,
         shuffle=False,
         num_workers=0,
-        collate_fn=partial(get_model_input, device=device),
+        collate_fn=partial(collate_fn, device=device),
         drop_last=False
     )
     test(model, test_loader)

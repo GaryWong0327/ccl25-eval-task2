@@ -17,47 +17,22 @@ from torch.utils.tensorboard import SummaryWriter
 from datetime import datetime
 
 
-
-
-def get_model_input(data, device=None):
-    """
-
-    :param data: input_ids1, input_ids2, label_starts, label_ends, true_label
-    :return:
-    """
-
-    def pad(d, max_len, v=0):
-        return d + [v] * (max_len - len(d))
-
-    bs = len(data)
-    max_len = max([len(x[0]) for x in data])
-
-    input_ids_list = []
-    attention_mask_list = []
-    target = []
-    labels = []
-    sentence_id = []
-    frame_label = []
+def collate_fn(data, device=None):
+    """Sentence-level collation for inter-argument attention."""
+    batch_input_ids = []
+    batch_attn_mask = []
+    batch_target = []
+    batch_labels = []
+    batch_frames = []
 
     for d in data:
-        input_ids_list.append(pad(d[0], max_len, 0))
-        attention_mask_list.append(pad(d[1], max_len, 0))
-        target.append(d[2])
-        labels.append(d[3])
-        sentence_id.append(d[4])
-        frame_label.append(d[5])
+        batch_input_ids.append(d[0])
+        batch_attn_mask.append(d[1])
+        batch_target.append(d[2])
+        batch_labels.append(d[3])
+        batch_frames.append(d[5])
 
-    input_ids = np.array(input_ids_list, dtype=np.compat.long)
-    attention_mask = np.array(attention_mask_list, dtype=np.compat.long)
-    labels = np.array(labels, dtype=np.int64)
-    frame_label = np.array(frame_label, dtype=np.int64)
-
-    input_ids = torch.from_numpy(input_ids).to(device)
-    attention_mask = torch.from_numpy(attention_mask).to(device)
-    labels = torch.from_numpy(labels).long().to(device)
-    frame_label = torch.from_numpy(frame_label).long().to(device)
-
-    return input_ids, attention_mask, target, labels, sentence_id, frame_label
+    return batch_input_ids, batch_attn_mask, batch_target, batch_labels, batch_frames
 
 
 def eval(model, val_loader):
@@ -66,13 +41,21 @@ def eval(model, val_loader):
     total = 0.0
     with torch.no_grad():
         for step, batch in tqdm(enumerate(val_loader), total=len(val_loader), desc='eval'):
-            input_ids, attention_mask, target, labels, sentence_id, frame_label = batch
+            input_ids_list, attention_mask_list, target, labels, frame_label = batch
 
-            output = model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=labels,
-                           frame_label=frame_label, device=device, for_test=True)
+            output = model(input_ids_list=input_ids_list, attention_mask_list=attention_mask_list,
+                           target=target, labels=labels, frame_label=frame_label,
+                           device=device, for_test=True)
             logits = output["logits"]
             pred = torch.argmax(F.softmax(logits, dim=-1), dim=-1)
-            correct += (pred == labels).sum().item()
+
+            # Flatten labels for comparison
+            all_lbl = []
+            for lbls in labels:
+                all_lbl.extend(lbls)
+            labels_cat = torch.tensor(all_lbl, device=device).long()
+
+            correct += (pred == labels_cat).sum().item()
             total += len(pred)
 
     return correct / (total + 1e-6)
@@ -96,10 +79,8 @@ def train(model, train_loader, val_loader, writer=None):
     optimizer = AdamW(optimizer_grouped_parameters,
                       lr=args.lr)
 
-    # adv = FGM(bert_model) if args.with_adv_train else None
     global_step = 0
     best_acc = 0.0
-    fgm = FGM(model)
     for i_epoch in range(1, 1 + args.num_train_epochs):
         total_loss = 0.0
         iter_bar = tqdm(train_loader, total=len(train_loader), desc=f'epoch_{i_epoch} ')
@@ -107,31 +88,23 @@ def train(model, train_loader, val_loader, writer=None):
         for step, batch in enumerate(iter_bar):
             global_step += 1
 
-            input_ids, attention_mask, target, labels, sentence_id, frame_label = batch
+            input_ids_list, attention_mask_list, target, labels, frame_label = batch
 
-            output = model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=labels,
-                           frame_label=frame_label, device=device)
+            output = model(input_ids_list=input_ids_list, attention_mask_list=attention_mask_list,
+                           target=target, labels=labels, frame_label=frame_label,
+                           device=device)
 
             loss = output['loss']
 
             total_loss += loss.item()
 
             if (step + 1) % 1000 == 0:
-                print(
-                    f'loss: {total_loss / (step + 1)}')
+                print(f'loss: {total_loss / (step + 1)}')
             if writer is not None and (step + 1) % 100 == 0:
                 writer.add_scalar('train/loss', total_loss / (step + 1), global_step)
                 writer.add_scalar('train/lr', optimizer.param_groups[0]['lr'], global_step)
 
             loss.backward()
-
-            # fgm.attack()  # embedding被修改了
-            # # optimizer.zero_grad() # 如果不想累加梯度，就把这里的注释取消
-            # loss_sum = \
-            # model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=labels,
-            #       frame_label=frame_label, device=device)['loss']
-            # loss_sum.backward()  # 反向传播，在正常的grad基础上，累加对抗训练的梯度
-            # fgm.restore()  # 恢复Embedding的参数
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             if (step + 1) % args.accumulate_gradients == 0:
@@ -143,8 +116,6 @@ def train(model, train_loader, val_loader, writer=None):
                 optimizer.step()
                 optimizer.zero_grad()
                 global_step += 1
-
-            # break
 
         acc = eval(model, val_loader)
         if writer is not None:
@@ -160,17 +131,13 @@ def train(model, train_loader, val_loader, writer=None):
         else:
             print(f'current acc: {acc}')
 
-        # train_loader.dataset.gen_data()
-
 
 if __name__ == '__main__':
-    # os.environ['CUDA_VISIBLE_DEVICES'] = '0'
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Auto-detect RoBERTa if available (falls back to BERT-wwm-ext)
     roberta_path = './chinese_roberta_wwm_ext'
     if os.path.isdir(roberta_path) and os.path.exists(os.path.join(roberta_path, 'pytorch_model.bin')):
-        print('[INFO] Using RoBERTa-wwm-ext (ALiBi position encoding)')
+        print('[INFO] Using RoBERTa-wwm-ext')
         config_file = os.path.join(roberta_path, 'config.json')
         vocab_file = os.path.join(roberta_path, 'vocab.txt')
         init_ckpt = os.path.join(roberta_path, 'pytorch_model.bin')
@@ -180,19 +147,15 @@ if __name__ == '__main__':
         vocab_file = args.vocab_file
         init_ckpt = args.init_checkpoint
 
-    tokenizer = BertTokenizer(vocab_file=vocab_file,
-                              do_lower_case=True)
+    tokenizer = BertTokenizer(vocab_file=vocab_file, do_lower_case=True)
 
-    train_dataset = Dataset("./dataset/cfn-train.json",
-                            "./dataset/frame_info.json",
-                            tokenizer)
-    dev_dataset = Dataset("./dataset/cfn-dev.json",
-                          "./dataset/frame_info.json",
-                          tokenizer)
+    train_dataset = Dataset("./dataset/cfn-train.json", "./dataset/frame_info.json", tokenizer)
+    dev_dataset = Dataset("./dataset/cfn-dev.json", "./dataset/frame_info.json", tokenizer)
 
     config = BertConfig.from_json_file(config_file)
     config.num_labels = train_dataset.num_labels
     config.num_frames = train_dataset.num_frames
+    config.frame_role_mask = train_dataset.frame_role_mask
     model = Model(config)
     state = torch.load(init_ckpt, map_location='cpu')
     msg = model.load_state_dict(state, strict=False)
@@ -203,7 +166,7 @@ if __name__ == '__main__':
         dataset=train_dataset,
         shuffle=True,
         num_workers=0,
-        collate_fn=partial(get_model_input, device=device),
+        collate_fn=partial(collate_fn, device=device),
         drop_last=True
     )
 
@@ -212,7 +175,7 @@ if __name__ == '__main__':
         dataset=dev_dataset,
         shuffle=False,
         num_workers=0,
-        collate_fn=partial(get_model_input, device=device),
+        collate_fn=partial(collate_fn, device=device),
         drop_last=False
     )
     writer = SummaryWriter(f'runs/task3_{datetime.now().strftime("%Y%m%d_%H%M%S")}')
