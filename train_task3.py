@@ -37,6 +37,7 @@ def get_model_input(data, device=None):
     target = []
     labels = []
     sentence_id = []
+    frame_label = []
 
     for d in data:
         input_ids_list.append(pad(d[0], max_len, 0))
@@ -44,16 +45,19 @@ def get_model_input(data, device=None):
         target.append(d[2])
         labels.append(d[3])
         sentence_id.append(d[4])
+        frame_label.append(d[5])
 
     input_ids = np.array(input_ids_list, dtype=np.compat.long)
     attention_mask = np.array(attention_mask_list, dtype=np.compat.long)
     labels = np.array(labels, dtype=np.int64)
+    frame_label = np.array(frame_label, dtype=np.int64)
 
     input_ids = torch.from_numpy(input_ids).to(device)
     attention_mask = torch.from_numpy(attention_mask).to(device)
     labels = torch.from_numpy(labels).long().to(device)
+    frame_label = torch.from_numpy(frame_label).long().to(device)
 
-    return input_ids, attention_mask, target, labels, sentence_id
+    return input_ids, attention_mask, target, labels, sentence_id, frame_label
 
 
 def eval(model, val_loader):
@@ -62,10 +66,10 @@ def eval(model, val_loader):
     total = 0.0
     with torch.no_grad():
         for step, batch in tqdm(enumerate(val_loader), total=len(val_loader), desc='eval'):
-            input_ids, attention_mask, target, labels, sentence_id = batch
+            input_ids, attention_mask, target, labels, sentence_id, frame_label = batch
 
             output = model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=labels,
-                           device=device, for_test=True)
+                           frame_label=frame_label, device=device, for_test=True)
             logits = output["logits"]
             pred = torch.argmax(F.softmax(logits, dim=-1), dim=-1)
             correct += (pred == labels).sum().item()
@@ -103,10 +107,10 @@ def train(model, train_loader, val_loader, writer=None):
         for step, batch in enumerate(iter_bar):
             global_step += 1
 
-            input_ids, attention_mask, target, labels, sentence_id = batch
+            input_ids, attention_mask, target, labels, sentence_id, frame_label = batch
 
             output = model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=labels,
-                           device=device)
+                           frame_label=frame_label, device=device)
 
             loss = output['loss']
 
@@ -124,8 +128,8 @@ def train(model, train_loader, val_loader, writer=None):
             # fgm.attack()  # embedding被修改了
             # # optimizer.zero_grad() # 如果不想累加梯度，就把这里的注释取消
             # loss_sum = \
-            # model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=labels, device=device)[
-            #     'loss']
+            # model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=labels,
+            #       frame_label=frame_label, device=device)['loss']
             # loss_sum.backward()  # 反向传播，在正常的grad基础上，累加对抗训练的梯度
             # fgm.restore()  # 恢复Embedding的参数
 
@@ -188,6 +192,7 @@ if __name__ == '__main__':
 
     config = BertConfig.from_json_file(config_file)
     config.num_labels = train_dataset.num_labels
+    config.num_frames = train_dataset.num_frames
     model = Model(config)
     state = torch.load(init_ckpt, map_location='cpu')
     msg = model.load_state_dict(state, strict=False)

@@ -21,9 +21,12 @@ class Model(nn.Module):
         self.max_width = 64
         self.width_embedding = nn.Embedding(self.max_width + 1, 64)
 
-        # MLP classifier: [h_start; h_end; h_max; h_avg; width_emb]
-        # 768 * 4 + 64 = 3136
-        feat_dim = 768 * 4 + 64
+        # Frame type embedding: embed the frame identity
+        self.frame_embedding = nn.Embedding(config.num_frames, 128)
+
+        # MLP classifier: [h_start; h_end; h_max; h_avg; width_emb; frame_emb]
+        # 768 * 4 + 64 + 128 = 3264
+        feat_dim = 768 * 4 + 64 + 128
         self.classifier = nn.Sequential(
             nn.Linear(feat_dim, 768),
             nn.ReLU(),
@@ -31,7 +34,7 @@ class Model(nn.Module):
             nn.Linear(768, config.num_labels)
         )
 
-    def forward(self, input_ids=None, attention_mask=None, target=None, labels=None, device=None, for_test=False):
+    def forward(self, input_ids=None, attention_mask=None, target=None, labels=None, frame_label=None, device=None, for_test=False):
 
         bert_out = self.bert(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
         # hidden_token = bert_out.last_hidden_state
@@ -58,10 +61,13 @@ class Model(nn.Module):
             width = min(e - s, self.max_width)
             w_emb = self.width_embedding(torch.tensor(width, dtype=torch.long, device=device))
 
-            feat = torch.cat([h_start, h_end, h_max, h_avg, w_emb], dim=-1)  # (3136,)
+            # Frame type embedding
+            f_emb = self.frame_embedding(frame_label[i])  # (128,)
+
+            feat = torch.cat([h_start, h_end, h_max, h_avg, w_emb, f_emb], dim=-1)  # (3264,)
             span_features.append(feat)
 
-        span_features = torch.stack(span_features, dim=0)  # (B, 3136)
+        span_features = torch.stack(span_features, dim=0)  # (B, 3264)
         span_features = self.dropout(span_features)
         logits = self.classifier(span_features)  # (B, num_labels)
 

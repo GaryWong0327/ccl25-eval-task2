@@ -15,7 +15,7 @@ import os
 
 class Dataset(torch.utils.data.Dataset):
 
-    def __init__(self, json_file, label_file, task2_file, tokenizer, for_test=False):
+    def __init__(self, json_file, label_file, task1_file, task2_file, tokenizer, for_test=False):
         aeda_chars = [".", ";", "?", ":", "!", ",", "，", "。"]
         self.for_test = for_test
         self.tokenizer = tokenizer
@@ -23,6 +23,8 @@ class Dataset(torch.utils.data.Dataset):
             self.all_data = json.load(f)
         with codecs.open(label_file, 'r', encoding='utf8') as f:
             self.ori_labels = json.load(f)
+        with codecs.open(task1_file, 'r', encoding='utf8') as f:
+            self.task1_data = json.load(f)
         with codecs.open(task2_file, 'r', encoding='utf8') as f:
             self.task2_data = json.load(f)
         self.idx2label = []
@@ -33,6 +35,18 @@ class Dataset(torch.utils.data.Dataset):
         self.label2idx = {}
         for i in range(len(self.idx2label)):
             self.label2idx[self.idx2label[i]] = i
+
+        # Build frame→idx mapping
+        self.frame2idx = {}
+        for i, line in enumerate(self.ori_labels):
+            self.frame2idx[line["frame_name"]] = i
+        self.num_frames = len(self.frame2idx)
+
+        # Build sentence_id→frame_label mapping from Task 1 output
+        self.sent2frame = {}
+        for item in self.task1_data:
+            self.sent2frame[item[0]] = self.frame2idx.get(item[1], 0)
+
         self.data_dict = {}
         for line in self.all_data:
             text = line["text"]
@@ -86,8 +100,9 @@ class Dataset(torch.utils.data.Dataset):
 
         sentence_id = d1["sentence_id"]
         ori_target = d1["ori_target"]
+        frame_label = self.sent2frame.get(sentence_id, 0)
 
-        return input_ids, attention_mask, label_idx, sentence_id, ori_target
+        return input_ids, attention_mask, label_idx, sentence_id, ori_target, frame_label
 
 
 def get_model_input(data, device=None):
@@ -108,6 +123,7 @@ def get_model_input(data, device=None):
     target = []
     sentence_id = []
     ori_target = []
+    frame_label = []
 
     for d in data:
         input_ids_list.append(pad(d[0], max_len, 0))
@@ -115,14 +131,17 @@ def get_model_input(data, device=None):
         target.append(d[2])
         sentence_id.append(d[3])
         ori_target.append(d[4])
+        frame_label.append(d[5])
 
     input_ids = np.array(input_ids_list, dtype=np.compat.long)
     attention_mask = np.array(attention_mask_list, dtype=np.compat.long)
+    frame_label = np.array(frame_label, dtype=np.int64)
 
     input_ids = torch.from_numpy(input_ids).to(device)
     attention_mask = torch.from_numpy(attention_mask).to(device)
+    frame_label = torch.from_numpy(frame_label).long().to(device)
 
-    return input_ids, attention_mask, target, sentence_id, ori_target
+    return input_ids, attention_mask, target, sentence_id, ori_target, frame_label
 
 
 def test(model, val_loader):
@@ -131,10 +150,10 @@ def test(model, val_loader):
     predicts = []
     with torch.no_grad():
         for step, batch in tqdm(enumerate(val_loader), total=len(val_loader), desc='eval'):
-            input_ids, attention_mask, target, sentence_id, ori_target = batch
+            input_ids, attention_mask, target, sentence_id, ori_target, frame_label = batch
 
             output = model(input_ids=input_ids, attention_mask=attention_mask, target=target, labels=None,
-                           device=device, for_test=True)
+                           frame_label=frame_label, device=device, for_test=True)
             logits = output["logits"]
             pred = torch.argmax(F.softmax(logits, dim=-1), dim=-1)
             for i in range(len(pred)):
@@ -164,11 +183,13 @@ if __name__ == '__main__':
 
     test_dataset = Dataset("./dataset/cfn-test-B.json",
                             "./dataset/frame_info.json",
+                            "./dataset/B_task1_test.json",
                             "./dataset/B_task2_test.json",
                             tokenizer)
 
     config = BertConfig.from_json_file(config_file)
     config.num_labels = test_dataset.num_labels
+    config.num_frames = test_dataset.num_frames
     model = Model(config)
     state = torch.load("saves/model_task3_best.bin", map_location='cpu')
     msg = model.load_state_dict(state, strict=False)

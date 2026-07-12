@@ -22,11 +22,19 @@ class Dataset(torch.utils.data.Dataset):
         self.label2idx = {}
         for i in range(len(self.idx2label)):
             self.label2idx[self.idx2label[i]] = i
+        # Build frame→idx mapping
+        self.frame2idx = {}
+        for i, line in enumerate(self.ori_labels):
+            self.frame2idx[line["frame_name"]] = i
+        self.num_frames = len(self.frame2idx)
+
         self.data = []
         for line in self.all_data:
             text = line["text"]
             target = [line["target"][-1]["start"] + 1, line["target"][-1]["end"] + 1]
             cfn_spans = line["cfn_spans"]
+            frame_name = line["frame"]
+            frame_label = self.frame2idx[frame_name]
             for spans in cfn_spans:
                 if spans["end"] + 1 < target[0]:
                     label_idx = [spans["start"] + 1, spans["end"] + 1]
@@ -39,7 +47,8 @@ class Dataset(torch.utils.data.Dataset):
                     "label_idx": label_idx,
                     "sentence_id": line["sentence_id"],
                     "target": target,
-                    "fe_text": fe_text
+                    "fe_text": fe_text,
+                    "frame_label": frame_label
                 })
         self.num_labels = len(self.idx2label)
         pass
@@ -74,8 +83,9 @@ class Dataset(torch.utils.data.Dataset):
 
         label = d1["label_class"]
         sentence_id = d1["sentence_id"]
+        frame_label = d1["frame_label"]
 
-        return input_ids, attention_mask, label_idx, label, sentence_id
+        return input_ids, attention_mask, label_idx, label, sentence_id, frame_label
 
 
 if __name__ == '__main__':
