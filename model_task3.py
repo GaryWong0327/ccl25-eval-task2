@@ -1,4 +1,3 @@
-import math
 import torch
 import torch.nn as nn
 from transformers import BertModel
@@ -10,66 +9,68 @@ class Model(nn.Module):
         super(Model, self).__init__()
         self.config = config
         self.num_labels = config.num_labels
-        self.inner_dim = 64
         self.bert = BertModel(config)
         self.lstm = nn.LSTM(768, 768 // 2, num_layers=1, batch_first=True,
                             bidirectional=True)
         classifier_dropout = (
             config.classifier_dropout if config.classifier_dropout is not None else config.hidden_dropout_prob
         )
-
         self.dropout = nn.Dropout(classifier_dropout)
-        self.dense = nn.Linear(config.hidden_size, config.num_labels * self.inner_dim * 2)
 
-        # ALiBi slopes (non-learned, fixed geometric series)
-        slopes = self._get_alibi_slopes(config.num_labels)
-        self.register_buffer('alibi_slopes', slopes)
+        # Span width embedding: embed the length of the argument span
+        self.max_width = 64
+        self.width_embedding = nn.Embedding(self.max_width + 1, 64)
 
-    @staticmethod
-    def _get_alibi_slopes(n_heads):
-        n = 2 ** math.floor(math.log2(n_heads))
-        m_0 = 2.0 ** (-8.0 / n)
-        m = torch.pow(m_0, torch.arange(1, 1 + n))
-        if n < n_heads:
-            m_hat_0 = 2.0 ** (-4.0 / n)
-            m_hat = torch.pow(m_hat_0, torch.arange(1, 1 + 2 * (n_heads - n), 2))
-            m = torch.cat([m, m_hat])
-        return m[:n_heads]
+        # MLP classifier: [h_start; h_end; h_max; h_avg; width_emb]
+        # 768 * 4 + 64 = 3136
+        feat_dim = 768 * 4 + 64
+        self.classifier = nn.Sequential(
+            nn.Linear(feat_dim, 768),
+            nn.ReLU(),
+            nn.Dropout(classifier_dropout),
+            nn.Linear(768, config.num_labels)
+        )
 
     def forward(self, input_ids=None, attention_mask=None, target=None, labels=None, device=None, for_test=False):
 
         bert_out = self.bert(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
         # hidden_token = bert_out.last_hidden_state
         hidden_token = (bert_out["hidden_states"][-4] + bert_out["hidden_states"][-3] + bert_out["hidden_states"][-2] + bert_out["hidden_states"][-1]) / 4
-        outputs = self.dense(hidden_token)
         # lstm_out, (hidden, _) = self.lstm(hidden_token)
-        # outputs = self.dense(lstm_out)
-        outputs = torch.split(outputs, self.inner_dim * 2, dim=-1)
-        # outputs:(batch_size, seq_len, ent_type_size, inner_dim*2)
-        outputs = torch.stack(outputs, dim=-2)
-        # qw,kw:(batch_size, seq_len, ent_type_size, inner_dim)
-        qw, kw = outputs[..., :self.inner_dim], outputs[..., self.inner_dim:]
+        # hidden_token = lstm_out
 
-        # ALiBi linear bias (replaces RoPE)
-        # logits:(batch_size, ent_type_size, seq_len, seq_len)
-        logits = torch.einsum('bmhd,bnhd->bhmn', qw, kw)
-        logits = logits / self.inner_dim ** 0.5
+        # Build enriched span representation for each sample in batch
+        batch_size = hidden_token.shape[0]
+        span_features = []
+        for i in range(batch_size):
+            s, e = target[i]  # argument span start, end (label_idx)
 
-        seq_len = hidden_token.shape[1]
-        positions = torch.arange(seq_len, device=device)
-        # Signed distance: penalize distant token pairs
-        distances = positions.unsqueeze(1) - positions.unsqueeze(0)  # (L, L)
-        alibi_bias = self.alibi_slopes.view(-1, 1, 1) * distances.unsqueeze(0)  # (num_labels, L, L)
-        logits = logits + alibi_bias.unsqueeze(0)  # (B, num_labels, L, L)
+            # Boundary tokens
+            h_start = hidden_token[i, s, :]         # (768,)
+            h_end = hidden_token[i, e, :]           # (768,)
 
-        token_logits = torch.concat([logits[i][:, target[i][0], target[i][1]].unsqueeze(0) for i in range(len(target))], dim=0)
+            # Internal token pooling
+            inner = hidden_token[i, s:e + 1, :]     # (span_len, 768)
+            h_max = inner.max(dim=0)[0]             # (768,)
+            h_avg = inner.mean(dim=0)               # (768,)
+
+            # Span width embedding
+            width = min(e - s, self.max_width)
+            w_emb = self.width_embedding(torch.tensor(width, dtype=torch.long, device=device))
+
+            feat = torch.cat([h_start, h_end, h_max, h_avg, w_emb], dim=-1)  # (3136,)
+            span_features.append(feat)
+
+        span_features = torch.stack(span_features, dim=0)  # (B, 3136)
+        span_features = self.dropout(span_features)
+        logits = self.classifier(span_features)  # (B, num_labels)
 
         if for_test:
             loss = None
         else:
             loss_fc = torch.nn.CrossEntropyLoss()
-            loss = loss_fc(token_logits, labels)
+            loss = loss_fc(logits, labels)
         return {
-            "logits": token_logits,
+            "logits": logits,
             "loss": loss
         }
